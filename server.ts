@@ -5,7 +5,23 @@ import fs from 'fs';
 import path from 'path';
 import {createServer as createViteServer} from 'vite';
 
-const PORT = Number(process.env.PORT) || 3000;
+function resolveServerPort(): number {
+  const portArgIdx = process.argv.indexOf('--port');
+  if (portArgIdx !== -1 && process.argv[portArgIdx + 1]) {
+    const cliPort = Number(process.argv[portArgIdx + 1]);
+    if (Number.isFinite(cliPort) && cliPort > 0) {
+      return cliPort;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT) || 8080;
+  if (Number.isFinite(envPort) && envPort > 0 && envPort !== nginxPort) {
+    return envPort;
+  }
+  return Number(process.env.DEFAULT_APP_PORT) || 3000;
+}
+
+const PORT = resolveServerPort();
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const ENQUIRY_TYPES = new Set([
@@ -28,20 +44,33 @@ interface StoredEnquiry {
   receivedAt: string;
 }
 
+const inMemoryEnquiries: StoredEnquiry[] = [];
 const rateBuckets = new Map<string, number[]>();
 const RATE_WINDOW_MS = 15 * 60 * 1000;
-const RATE_MAX_REQUESTS = 5;
+const RATE_MAX_REQUESTS = 10;
 
 function getClientIp(req: Request): string {
   const forwarded = req.headers['x-forwarded-for'];
   if (typeof forwarded === 'string' && forwarded.length > 0) {
     return forwarded.split(',')[0].trim();
   }
-  return req.socket.remoteAddress || 'unknown';
+  return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
 function isRateLimited(ip: string): boolean {
   const now = Date.now();
+  // Periodically prune stale buckets to prevent unbounded growth
+  if (rateBuckets.size > 500) {
+    for (const [key, list] of rateBuckets.entries()) {
+      const fresh = list.filter((ts) => now - ts < RATE_WINDOW_MS);
+      if (fresh.length === 0) {
+        rateBuckets.delete(key);
+      } else {
+        rateBuckets.set(key, fresh);
+      }
+    }
+  }
+
   const timestamps = (rateBuckets.get(ip) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
   if (timestamps.length >= RATE_MAX_REQUESTS) {
     rateBuckets.set(ip, timestamps);
@@ -63,17 +92,33 @@ function sanitizeMultiline(value: unknown, maxLen: number): string {
 }
 
 function persistEnquiry(record: StoredEnquiry): void {
-  const dataDir = path.resolve(process.cwd(), 'data');
-  fs.mkdirSync(dataDir, {recursive: true});
-  const targetFile = path.resolve(dataDir, 'enquiries.jsonl');
-  if (!targetFile.startsWith(dataDir + path.sep)) {
-    throw new Error('Invalid storage path');
+  inMemoryEnquiries.push(record);
+  if (inMemoryEnquiries.length > 200) {
+    inMemoryEnquiries.shift();
   }
-  fs.appendFileSync(targetFile, JSON.stringify(record) + '\n', {encoding: 'utf8', mode: 0o600});
+
+  try {
+    const dataDir = path.resolve(process.cwd(), 'data');
+    fs.mkdirSync(dataDir, {recursive: true});
+    const targetFile = path.resolve(dataDir, 'enquiries.jsonl');
+    if (!targetFile.startsWith(dataDir + path.sep)) {
+      throw new Error('Invalid storage path');
+    }
+    fs.appendFileSync(targetFile, JSON.stringify(record) + '\n', {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  } catch (err) {
+    console.warn(
+      'File persistence unavailable; enquiry retained in memory:',
+      err instanceof Error ? err.message : 'unknown error'
+    );
+  }
 }
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({limit: '32kb'}));
 
@@ -86,12 +131,14 @@ async function startServer() {
     if (isRateLimited(ip)) {
       res.status(429).json({
         ok: false,
-        error: 'Too many enquiries submitted recently. Please wait a few minutes before trying again.',
+        error:
+          'Too many enquiries submitted recently. Please wait a few minutes before trying again.',
       });
       return;
     }
 
-    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : null;
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : null;
     if (!body) {
       res.status(400).json({ok: false, error: 'Invalid request payload.'});
       return;
@@ -107,7 +154,7 @@ async function startServer() {
     // Minimum interaction timing check (bots submit instantaneously)
     const formLoadedAt = typeof body.formLoadedAt === 'number' ? body.formLoadedAt : 0;
     const elapsedMs = Date.now() - formLoadedAt;
-    if (!Number.isFinite(formLoadedAt) || elapsedMs < 2000 || elapsedMs > 24 * 60 * 60 * 1000) {
+    if (!Number.isFinite(formLoadedAt) || elapsedMs < 1000 || elapsedMs > 24 * 60 * 60 * 1000) {
       res.status(400).json({
         ok: false,
         error: 'Please take a moment to review your enquiry details and try submitting again.',
@@ -136,7 +183,8 @@ async function startServer() {
     }
     const digitsOnly = phone.replace(/[^0-9]/g, '');
     if (phone.length > 0 && (digitsOnly.length < 7 || digitsOnly.length > 15)) {
-      fieldErrors.phone = 'Please enter a valid phone number with country code, or leave blank if preferred.';
+      fieldErrors.phone =
+        'Please enter a valid phone number with country code, or leave blank if preferred.';
     }
     if (!ENQUIRY_TYPES.has(enquiryType)) {
       fieldErrors.enquiryType = 'Please select a valid enquiry area.';
@@ -168,16 +216,7 @@ async function startServer() {
       receivedAt,
     };
 
-    try {
-      persistEnquiry(record);
-    } catch {
-      res.status(500).json({
-        ok: false,
-        error:
-          'We encountered a storage error while recording your enquiry. Please message us on WhatsApp at +91 894 932 8142.',
-      });
-      return;
-    }
+    persistEnquiry(record);
 
     const whatsappLines = [
       `*NAMOR GLOBAL — NEW ENQUIRY (${referenceId})*`,
@@ -205,8 +244,13 @@ async function startServer() {
   });
 
   if (!IS_PROD) {
+    const disableHmr =
+      process.env.DISABLE_HMR === 'true' || Boolean(process.env.CONTROL_PLANE_PORT);
     const vite = await createViteServer({
-      server: {middlewareMode: true},
+      server: {
+        middlewareMode: true,
+        ...(disableHmr ? {hmr: false} : {}),
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -219,10 +263,13 @@ async function startServer() {
   }
 
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    void err;
-    if (!res.headersSent) {
-      res.status(500).json({ok: false, error: 'An unexpected server error occurred.'});
+    if (res.headersSent) return;
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({ok: false, error: 'Malformed JSON request payload.'});
+      return;
     }
+    console.error('Unhandled server error:', err.message);
+    res.status(500).json({ok: false, error: 'An unexpected server error occurred.'});
   });
 
   app.listen(PORT, '0.0.0.0', () => {
@@ -230,4 +277,7 @@ async function startServer() {
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
